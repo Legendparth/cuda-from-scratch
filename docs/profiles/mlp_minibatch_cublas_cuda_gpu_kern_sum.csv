@@ -1,0 +1,14 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+14.9,17627014,1874,9406.1,7680.0,7551,1214957,41048.5,ampere_sgemm_32x128_nt
+14.1,16654491,2186,7618.7,7584.0,7519,10656,192.3,void cutlass::Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nn_align1>(T1::Params)
+12.7,15026992,3748,4009.3,3264.0,3232,1157550,22709.6,"bias_grad_kernel(const float *, float *, int, int)"
+11.9,14093052,7496,1880.1,1248.0,992,11200,1315.7,"sgd_kernel(float *, const float *, float, int)"
+10.5,12339169,2186,5644.6,5024.0,4959,1237837,26366.9,ampere_sgemm_32x32_sliced1x4_nn
+9.1,10755376,2188,4915.6,4672.0,1984,670646,14244.1,"gather_rows_kernel(const float *, const int *, const int *, float *, int *, int, int)"
+7.5,8827262,1874,4710.4,4064.0,4063,1177358,27102.9,ampere_sgemm_32x32_sliced1x4_nt
+6.6,7833830,1874,4180.3,3360.0,3327,1145006,27709.0,ampere_sgemm_32x128_tn
+4.4,5246592,4376,1198.9,1248.0,1087,2272,107.6,"bias_act_kernel(float *, const float *, int, int, bool)"
+3.3,3950144,2186,1807.0,1792.0,1759,4608,125.7,"void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, float, float, float, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)"
+2.9,3452102,1874,1842.1,1824.0,1791,2496,51.5,"softmax_ce_kernel(const float *, const int *, float *, float *, int, int, float)"
+1.8,2120064,1874,1131.3,1120.0,1087,2208,84.4,"relu_bwd_kernel(float *, const float *, int)"
+0.0,33088,4,8272.0,6384.0,2560,17760,6937.9,"void gemmSN_NN_kernel<float, (int)256, (int)4, (int)2, (int)8, (int)4, (int)4, (bool)0, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<float>>(cublasGemmSmallNParams<T9, T10, T11, T1>)"

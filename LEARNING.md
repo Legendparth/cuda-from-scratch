@@ -72,3 +72,24 @@ with small batches the GPU idles between tiny kernels; try batch 256 and compare
 - What is a bank conflict? Show one in your transpose and how padding removed it.
 - Why does cuBLAS still beat you at 4096? (double buffering, autotuned tile sizes, SASS-level tuning)
 - Where did the MLP spend time (Nsight Systems)? Was it GEMM, elementwise, or launch overhead/H2D copies?
+
+## Enabling Nsight Compute (one-time, needs sudo)
+`ncu` fails with `ERR_NVGPUCTRPERM` because the driver restricts GPU performance counters to admins.
+Either run it as root for a single session:
+```bash
+sudo $(which ncu) --set full -k regex:sgemm -o profiles/sgemm ./build/sgemm 1024
+```
+or allow it for all users permanently (NVIDIA's documented method), then reboot:
+```bash
+echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' | sudo tee /etc/modprobe.d/nvidia-profiling.conf
+sudo update-initramfs -u
+sudo reboot
+```
+Then `scripts/profile.sh ncu sgemm 1024` and open the `.ncu-rep` in `ncu-ui` (also in the conda env)
+for screenshots: Speed Of Light, Memory Workload Analysis, Warp State Statistics for each SGEMM version.
+
+## Further optimisations (open)
+- MLP own backend: GEMM templated on transposed layouts, to remove the explicit transpose (21% of GPU time).
+- Mini-batch MLP: launch-bound. Fuse all SGD updates into one kernel, fuse bias+ReLU into the GEMM epilogue, or capture an iteration in a CUDA Graph.
+- WMMA: double buffering with `cp.async`, 128x128 block tiles.
+- AMD: `hipify-perl` the kernels if ROCm hardware becomes available.

@@ -229,9 +229,51 @@ inline bool sgemm_vectorized(int M, int N, int K, float alpha, const float* A, c
   return true;
 }
 
-// The MLP's "own" backend uses this.
+// The MLP's "own" backend uses this. Shape-based dispatch: the 128x128 register-tiled kernels
+// waste most of each tile when N or M is tiny (the NumPy-compat net has N = 10), so skinny
+// problems go to the 32x32 shared-memory kernel instead.
+//
+// Split-K: when the output is small but K is long (the weight gradient A^T * dZ has K = batch
+// size = 41000), there are too few output tiles to fill the GPU. Each block then handles one
+// K-slice (blockIdx.z) and atomically adds its partial tile into a zeroed C.
+__global__ void sgemm_smem_splitk_kernel(int M, int N, int K, int k_per_split, float alpha,
+                                         const float* A, const float* B, float* C) {
+  __shared__ float As[T3][T3];
+  __shared__ float Bs[T3][T3];
+  int tx = threadIdx.x, ty = threadIdx.y;
+  int row = blockIdx.y * T3 + ty, col = blockIdx.x * T3 + tx;
+  int kb = blockIdx.z * k_per_split, ke = min(K, kb + k_per_split);
+  float acc = 0.f;
+  for (int k0 = kb; k0 < ke; k0 += T3) {
+    As[ty][tx] = (row < M && k0 + tx < ke) ? A[size_t(row) * K + k0 + tx] : 0.f;
+    Bs[ty][tx] = (k0 + ty < ke && col < N) ? B[size_t(k0 + ty) * N + col] : 0.f;
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < T3; ++k) acc += As[ty][k] * Bs[k][tx];
+    __syncthreads();
+  }
+  if (row < M && col < N) atomicAdd(&C[size_t(row) * N + col], alpha * acc);
+}
+inline void sgemm_smem_splitk(int M, int N, int K, float alpha, const float* A, const float* B, float* C) {
+  int tiles = ceil_div(M, T3) * ceil_div(N, T3);
+  int splits = std::max(1, std::min(ceil_div(K, 1024), ceil_div(160, tiles)));  // aim for ~160 blocks
+  int kps = ceil_div(ceil_div(K, splits), T3) * T3;
+  splits = ceil_div(K, kps);
+  CUDA_CHECK(cudaMemsetAsync(C, 0, size_t(M) * N * sizeof(float)));
+  dim3 block(T3, T3), grid(ceil_div(N, T3), ceil_div(M, T3), splits);
+  sgemm_smem_splitk_kernel<<<grid, block>>>(M, N, K, kps, alpha, A, B, C);
+}
+
 inline bool sgemm_best(int M, int N, int K, float alpha, const float* A, const float* B,
                        float beta, float* C) {
+  if (N < 64 || M < 64) {
+    int tiles = ceil_div(M, T3) * ceil_div(N, T3);
+    if (beta == 0.f && tiles < 80 && K >= 4096) {
+      sgemm_smem_splitk(M, N, K, alpha, A, B, C);
+      return true;
+    }
+    return sgemm_smem_tiled(M, N, K, alpha, A, B, beta, C);
+  }
   return sgemm_vectorized(M, N, K, alpha, A, B, beta, C);
 }
 

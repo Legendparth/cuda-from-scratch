@@ -2,8 +2,17 @@
 name: cuda
 channels:
   - conda-forge
+  - nvidia
 dependencies:
   - cuda-version=12.8
   - cuda-nvcc=12.8
   - cuda-cudart-dev=12.8
   - libcublas-dev
+  - nsight-systems
+  - nvidia::nsight-compute=2025.1.1.2
+  - python=3.11
+  - numpy
+  - pandas
+  - matplotlib
+variables:
+  PYTHONNOUSERSITE: "1"   # ignore ~/.local site-packages (they shadow the env's numpy/pandas)

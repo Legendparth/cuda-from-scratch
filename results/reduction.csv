@@ -1,10 +1,4 @@
 gpu,kernel,version,size,time_ms,metric,unit,max_abs_err,pass,pct_of_ref
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,atomic_naive,16777216,30.6493,2.18957,GB/s,921,1,1.68605
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,shared_tree,16777216,0.534144,125.638,GB/s,14,1,96.7459
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,warp_shuffle,16777216,0.534528,125.548,GB/s,0,1,96.6764
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,atomic_naive,1000003,2.00397,1.99605,GB/s,0.96875,1,1.53703
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,shared_tree,1000003,0.03584,111.607,GB/s,0.25,1,85.9418
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,warp_shuffle,1000003,0.03584,111.607,GB/s,0.03125,1,85.9418
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,atomic_naive,16777216,30.6422,2.19008,GB/s,908,1,1.68644
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,shared_tree,16777216,0.534272,125.608,GB/s,15,1,96.7228
-"NVIDIA GeForce RTX 3050 6GB Laptop GPU",reduction,warp_shuffle,16777216,0.534528,125.548,GB/s,1,1,96.6764
+NVIDIA GeForce RTX 3050 6GB Laptop GPU,reduction,atomic_naive,16777216,30.6432,2.19001,GB/s,920,1,1.68639
+NVIDIA GeForce RTX 3050 6GB Laptop GPU,reduction,shared_tree,16777216,0.534304,125.601,GB/s,14,1,96.717
+NVIDIA GeForce RTX 3050 6GB Laptop GPU,reduction,warp_shuffle,16777216,0.534528,125.548,GB/s,1,1,96.6764

@@ -1,0 +1,2 @@
+impl,iterations,total_s,mean_ms_per_iter,test_acc_pct
+numpy,500,22.9323,45.8647,89.10

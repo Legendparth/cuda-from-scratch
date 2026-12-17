@@ -35,7 +35,15 @@ struct DeviceInfo {
   std::string name;
   int cc_major = 0, cc_minor = 0, sm_count = 0;
   double peak_bw_gbs = 0.0;  // theoretical DRAM bandwidth
+  double peak_fp32_gflops = 0.0;  // SMs x FP32 lanes/SM x 2 (FMA) x max SM clock
 };
+
+// FP32 lanes per SM: 128 on GA10x (CC 8.6/8.7) and Ada (8.9); 64 on GA100 (8.0) and Volta/Turing.
+inline int fp32_lanes_per_sm(int major, int minor) {
+  if (major == 8 && minor == 0) return 64;
+  if (major >= 8) return 128;
+  return 64;
+}
 
 inline DeviceInfo query_device(bool print = true) {
   int dev = 0;
@@ -53,12 +61,17 @@ inline DeviceInfo query_device(bool print = true) {
   // x2 for double data rate. Note: some drivers report a clock that already
   // includes the DDR factor; cross-check against the spec sheet for your GPU.
   d.peak_bw_gbs = 2.0 * mem_clock_khz * 1e3 * (bus_bits / 8.0) / 1e9;
+  int sm_clock_khz = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&sm_clock_khz, cudaDevAttrClockRate, dev));
+  // Max clock: a power-limited laptop GPU usually runs below it under sustained load.
+  d.peak_fp32_gflops = double(d.sm_count) * fp32_lanes_per_sm(d.cc_major, d.cc_minor) * 2.0 *
+                       sm_clock_khz * 1e3 / 1e9;
   int rt = 0, drv = 0;
   CUDA_CHECK(cudaRuntimeGetVersion(&rt));
   CUDA_CHECK(cudaDriverGetVersion(&drv));
   if (print) {
-    std::printf("GPU: %s | CC %d.%d | %d SMs | peak DRAM BW ~%.1f GB/s | runtime %d | driver %d\n",
-                d.name.c_str(), d.cc_major, d.cc_minor, d.sm_count, d.peak_bw_gbs, rt, drv);
+    std::printf("GPU: %s | CC %d.%d | %d SMs | peak DRAM BW ~%.1f GB/s | peak FP32 ~%.0f GFLOPS | runtime %d | driver %d\n",
+                d.name.c_str(), d.cc_major, d.cc_minor, d.sm_count, d.peak_bw_gbs, d.peak_fp32_gflops, rt, drv);
   }
   return d;
 }
@@ -114,7 +127,9 @@ inline float max_abs(const std::vector<float>& a) {
 class Csv {
  public:
   explicit Csv(const std::string& file) {
-    std::string path = std::string(RESULTS_DIR) + "/" + file;
+    // CFS_RESULTS_DIR overrides the default (ctest uses it so tests don't pollute results/).
+    const char* env = std::getenv("CFS_RESULTS_DIR");
+    std::string path = std::string(env && *env ? env : RESULTS_DIR) + "/" + file;
     bool exists = std::ifstream(path).good();
     f_.open(path, std::ios::app);
     if (!exists) f_ << "gpu,kernel,version,size,time_ms,metric,unit,max_abs_err,pass,pct_of_ref\n";
@@ -150,7 +165,7 @@ inline double run_variant(RunCtx& c, const char* version, const Launcher& launch
                           const std::vector<float>& ref) {
   CUDA_CHECK(cudaMemset(d_out, 0, ref.size() * sizeof(float)));
   if (!launch()) {
-    std::printf("  %-24s TODO (not implemented yet)\n", version);
+    std::printf("  %-24s skipped (not implemented / unsupported size)\n", version);
     return 0;
   }
   CUDA_CHECK(cudaGetLastError());

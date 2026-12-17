@@ -1,0 +1,12 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+46.8,75046923,150,500312.8,46847.5,43231,3098671,694449.7,ampere_sgemm_32x32_sliced1x4_nt
+35.2,56518377,50,1130367.5,1126942.0,1120655,1187470,13073.2,ampere_sgemm_32x32_sliced1x4_nn
+3.3,5278061,4,1319515.3,1160589.5,50368,2906514,1487794.7,"gather_rows_kernel(const float *, const int *, const int *, float *, int *, int, int)"
+2.8,4448095,50,88961.9,88639.0,87583,92094,1179.4,"softmax_ce_kernel(const float *, const int *, float *, float *, int, int, float)"
+2.6,4107708,100,41077.1,41055.0,38976,42848,707.4,"relu_bwd_kernel(float *, const float *, int)"
+2.5,3971456,156,25458.1,28607.5,1376,30143,6032.7,"bias_act_kernel(float *, const float *, int, int, bool)"
+2.4,3889595,150,25930.6,25567.0,24704,31552,919.0,"bias_grad_kernel(const float *, float *, int, int)"
+2.0,3130962,106,29537.4,30143.0,3808,52640,5920.4,ampere_sgemm_32x128_nn
+1.7,2806418,100,28064.2,27968.0,27455,29183,390.5,ampere_sgemm_32x128_tn
+0.5,770519,152,5069.2,5648.0,3520,6144,994.2,"void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, float, float, float, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)"
+0.3,442265,300,1474.2,1280.0,1184,2496,338.6,"sgd_kernel(float *, const float *, float, int)"

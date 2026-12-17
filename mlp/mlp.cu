@@ -1,20 +1,23 @@
-// Phase 4: MLP for MNIST on the GPU (port of your NumPy MLP).
+// Phase 4: MLP for MNIST on the GPU, a port of the NumPy MLP in
+// github.com/Legendparth/Basic_Neural_network_from_scratch (Neural_Network_5.py).
 //
-// Architecture: Linear -> ReLU -> ... -> Linear -> softmax cross-entropy, mini-batch SGD.
-// Set --layers to EXACTLY the sizes in your NumPy repo, and match its init, lr, batch size,
-// epochs and shuffling so the accuracy comparison is honest.
+// Architecture: Linear -> ReLU -> ... -> Linear -> softmax cross-entropy, SGD.
+// --numpy-compat reproduces the NumPy setup exactly (see usage()); the defaults are a
+// mini-batch configuration that trains a wider net faster.
+//
+// Data: by default the dataset is uploaded to the GPU once and each batch is gathered there
+// (gather_rows_kernel); --host-batches restores the per-batch CPU gather + copy for comparison.
 //
 // Backends:
 //   cpu    : plain C++ reference (also used by --check). Not NumPy: time NumPy separately.
 //   own    : your GEMM (include/sgemm_kernels.cuh) + your elementwise kernels below
 //   cublas : cuBLAS GEMM + your elementwise kernels below
 //
-// Usage: ./mlp --backend own|cublas|cpu --layers 784,128,10 --epochs 10 --batch 64 --lr 0.1
-//        ./mlp --check --backend cublas     gradient check of one batch vs the CPU reference
+// Usage: ./mlp --help
 //
 // Memory layout (row-major): activations are [batch x features], W is [in x out], b is [out].
 //   forward : A[l+1] = act(A[l] * W[l] + b[l])
-//   backward: dZ[L]  = (softmax(A[L]) - onehot(y)) / m
+//   backward: dZ[L]  = grad_scale * (softmax(A[L]) - onehot(y)) / m
 //             dW[l]  = A[l]^T * dZ[l+1],  db[l] = column sums of dZ[l+1]
 //             dZ[l]  = (dZ[l+1] * W[l]^T) .* (A[l] > 0)
 #include <cublas_v2.h>
@@ -45,8 +48,10 @@ struct Ops {
   virtual void gemm(bool tA, bool tB, int M, int N, int K, const float* A, const float* B, float* C) = 0;
   // A[m x n] = A + b (broadcast over rows), then ReLU if relu. In place.
   virtual void bias_act(float* A, const float* b, int m, int n, bool relu) = 0;
-  // dlogits = (softmax(logits) - onehot(labels)) / m; *loss_sum += sum of -log p[label].
-  virtual void softmax_ce(const float* logits, const int* labels, float* dlogits, float* loss_sum, int m, int n) = 0;
+  // dlogits = scale * (softmax(logits) - onehot(labels)) / m; *loss_sum += sum of -log p[label].
+  // scale = 1 is the true cross-entropy gradient; the NumPy repo uses 2 (see --numpy-compat).
+  virtual void softmax_ce(const float* logits, const int* labels, float* dlogits, float* loss_sum, int m, int n,
+                          float scale) = 0;
   // dA[i] *= (A[i] > 0). In place.
   virtual void relu_bwd(float* dA, const float* A, int count) = 0;
   // db[j] = sum_i dZ[i][j], dZ is m x n.
@@ -81,7 +86,8 @@ struct CpuOps : Ops {
         A[i * n + j] = relu && v < 0.f ? 0.f : v;
       }
   }
-  void softmax_ce(const float* logits, const int* labels, float* d, float* loss_sum, int m, int n) override {
+  void softmax_ce(const float* logits, const int* labels, float* d, float* loss_sum, int m, int n,
+                  float scale) override {
     for (int i = 0; i < m; ++i) {
       const float* z = logits + i * n;
       float mx = z[0];
@@ -90,7 +96,7 @@ struct CpuOps : Ops {
       for (int j = 0; j < n; ++j) s += std::exp(double(z[j] - mx));
       for (int j = 0; j < n; ++j) {
         float p = float(std::exp(double(z[j] - mx)) / s);
-        d[i * n + j] = (p - (j == labels[i] ? 1.f : 0.f)) / m;
+        d[i * n + j] = scale * (p - (j == labels[i] ? 1.f : 0.f)) / m;
       }
       *loss_sum += float(-(z[labels[i]] - mx - std::log(s)));
     }
@@ -127,7 +133,7 @@ static void gpu_bias_act(float* A, const float* b, int m, int n, bool relu) {
 // reduced with __shfl_xor_sync so every lane ends up with the result. Subtracting the max
 // keeps exp() from overflowing for large logits; log-sum-exp gives the loss directly.
 __global__ void softmax_ce_kernel(const float* logits, const int* labels, float* d, float* loss_sum,
-                                  int m, int n) {
+                                  int m, int n, float scale) {
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= m) return;
@@ -139,16 +145,17 @@ __global__ void softmax_ce_kernel(const float* logits, const int* labels, float*
   for (int j = lane; j < n; j += 32) sum += __expf(z[j] - mx);
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
   int y = labels[row];
-  float inv_m = 1.f / m;
+  float inv_m = scale / m;
   for (int j = lane; j < n; j += 32) {
     float p = __expf(z[j] - mx) / sum;
     d[size_t(row) * n + j] = (p - (j == y ? 1.f : 0.f)) * inv_m;
   }
   if (lane == 0) atomicAdd(loss_sum, -(z[y] - mx - logf(sum)));
 }
-static void gpu_softmax_ce(const float* logits, const int* labels, float* d, float* loss_sum, int m, int n) {
+static void gpu_softmax_ce(const float* logits, const int* labels, float* d, float* loss_sum, int m, int n,
+                           float scale) {
   const int rows_per_block = EB / 32;
-  softmax_ce_kernel<<<ceil_div(m, rows_per_block), EB>>>(logits, labels, d, loss_sum, m, n);
+  softmax_ce_kernel<<<ceil_div(m, rows_per_block), EB>>>(logits, labels, d, loss_sum, m, n, scale);
 }
 
 __global__ void relu_bwd_kernel(float* dA, const float* A, int count) {
@@ -159,18 +166,22 @@ static void gpu_relu_bwd(float* dA, const float* A, int count) {
   relu_bwd_kernel<<<ceil_div(count, EB), EB>>>(dA, A, count);
 }
 
-// Column sums: one thread per column, looping down the rows. Adjacent threads read adjacent
-// columns of the same row, so every load is coalesced. m is the batch size (small), so this
-// is cheap; for huge m you'd split rows across blocks and reduce like src/reduction.cu.
+// Column sums. Threads in x cover columns (coalesced reads along a row); blockIdx.y splits
+// the rows into chunks of BG_ROWS so a full batch (m = 41000, n = 10) still spreads over many
+// blocks. Each block adds its partial sum with one atomicAdd per column, so db is zeroed first.
+constexpr int BG_ROWS = 256;
 __global__ void bias_grad_kernel(const float* dZ, float* db, int m, int n) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= n) return;
+  int r0 = blockIdx.y * BG_ROWS, r1 = min(m, r0 + BG_ROWS);
   float s = 0.f;
-  for (int i = 0; i < m; ++i) s += dZ[size_t(i) * n + j];
-  db[j] = s;
+  for (int i = r0; i < r1; ++i) s += dZ[size_t(i) * n + j];
+  atomicAdd(&db[j], s);
 }
 static void gpu_bias_grad(const float* dZ, float* db, int m, int n) {
-  bias_grad_kernel<<<ceil_div(n, EB), EB>>>(dZ, db, m, n);
+  CUDA_CHECK(cudaMemsetAsync(db, 0, n * sizeof(float)));
+  int bx = std::min(n, 128);
+  bias_grad_kernel<<<dim3(ceil_div(n, bx), ceil_div(m, BG_ROWS)), bx>>>(dZ, db, m, n);
 }
 
 __global__ void sgd_kernel(float* W, const float* dW, float lr, int count) {
@@ -184,7 +195,9 @@ static void gpu_sgd(float* W, const float* dW, float lr, int count) {
 struct GpuOpsBase : Ops {
   bool on_gpu() const override { return true; }
   void bias_act(float* A, const float* b, int m, int n, bool relu) override { gpu_bias_act(A, b, m, n, relu); }
-  void softmax_ce(const float* z, const int* y, float* d, float* loss, int m, int n) override { gpu_softmax_ce(z, y, d, loss, m, n); }
+  void softmax_ce(const float* z, const int* y, float* d, float* loss, int m, int n, float scale) override {
+    gpu_softmax_ce(z, y, d, loss, m, n, scale);
+  }
   void relu_bwd(float* dA, const float* A, int count) override { gpu_relu_bwd(dA, A, count); }
   void bias_grad(const float* dZ, float* db, int m, int n) override { gpu_bias_grad(dZ, db, m, n); }
   void sgd(float* W, const float* dW, float lr, int count) override { gpu_sgd(W, dW, lr, count); }
@@ -267,10 +280,46 @@ static void copy_out(T* dst, const T* src, size_t n, bool gpu) {
 }
 
 // ============================================================ model
+// Gather rows idx[0..m) of a device-resident dataset into the input batch (and labels).
+// This replaces the per-batch host gather + cudaMemcpy: the dataset is uploaded once.
+__global__ void gather_rows_kernel(const float* X, const int* Y, const int* idx, float* out, int* yout,
+                                   int m, int f) {
+  int row = blockIdx.y;
+  int src = idx[row];
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < f; j += blockDim.x * gridDim.x)
+    out[size_t(row) * f + j] = X[size_t(src) * f + j];
+  if (blockIdx.x == 0 && threadIdx.x == 0) yout[row] = Y[src];
+}
+
+// A dataset copied to the GPU once.
+struct DevSet {
+  float* X = nullptr;
+  int* y = nullptr;
+  int* idx = nullptr;  // order of samples for the current epoch
+  int n = 0, f = 0;
+  explicit DevSet(const MnistSet& d) : n(d.n), f(d.rows * d.cols) {
+    CUDA_CHECK(cudaMalloc(&X, d.images.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&y, n * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&idx, n * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(X, d.images.data(), d.images.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(y, d.labels.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+    std::vector<int> id(n);
+    std::iota(id.begin(), id.end(), 0);
+    set_order(id);
+  }
+  void set_order(const std::vector<int>& id) {
+    CUDA_CHECK(cudaMemcpy(idx, id.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+  }
+  ~DevSet() { cudaFree(X); cudaFree(y); cudaFree(idx); }
+  DevSet(const DevSet&) = delete;
+  DevSet& operator=(const DevSet&) = delete;
+};
+
 struct Mlp {
   std::vector<int> sz;  // layer sizes, e.g. {784, 128, 10}
   int L = 0, maxB = 0;
   bool gpu = false;
+  float grad_scale = 1.f;
   std::vector<float*> W, b, dW, db, A, dZ;  // A[0] is the input batch
   int* y = nullptr;
   float* loss = nullptr;
@@ -306,7 +355,7 @@ struct Mlp {
     }
   }
   void backward(Ops& op, int m) {
-    op.softmax_ce(A[L], y, dZ[L], loss, m, sz[L]);
+    op.softmax_ce(A[L], y, dZ[L], loss, m, sz[L], grad_scale);
     for (int l = L - 1; l >= 0; --l) {
       op.gemm(true, false, sz[l], sz[l + 1], m, A[l], dZ[l + 1], dW[l]);
       op.bias_grad(dZ[l + 1], db[l], m, sz[l + 1]);
@@ -322,6 +371,7 @@ struct Mlp {
       op.sgd(b[l], db[l], lr, sz[l + 1]);
     }
   }
+  // Host path: gather on the CPU, copy the batch (used by the cpu backend and --host-batches).
   void load_batch(const MnistSet& d, const int* idx, int m, std::vector<float>& xb, std::vector<int>& yb) {
     const int f = sz[0];
     for (int i = 0; i < m; ++i) {
@@ -331,21 +381,76 @@ struct Mlp {
     copy_in(A[0], xb.data(), size_t(m) * f, gpu);
     copy_in(y, yb.data(), m, gpu);
   }
+  // Device path: rows [start, start + m) of the epoch order, gathered on the GPU.
+  void load_batch(const DevSet& d, int start, int m) {
+    int bx = 256;
+    gather_rows_kernel<<<dim3(ceil_div(d.f, bx), m), bx>>>(d.X, d.y, d.idx + start, A[0], y, m, d.f);
+  }
 };
 
-// He initialisation (matches the usual NumPy: randn * sqrt(2 / fan_in)). Change it to match yours.
-static std::vector<std::vector<float>> init_weights(const std::vector<int>& sz, unsigned seed) {
+// "he": randn * sqrt(2 / fan_in).  "uniform": rand - 0.5 in [-0.5, 0.5), the NumPy repo's init
+// (np.random.rand(n_neurons, n_inputs) - 0.5). Same distribution, different RNG stream.
+static std::vector<std::vector<float>> init_weights(const std::vector<int>& sz, unsigned seed,
+                                                    const std::string& mode) {
   std::mt19937 rng(seed);
   std::vector<std::vector<float>> w;
   for (size_t l = 0; l + 1 < sz.size(); ++l) {
     std::normal_distribution<float> nd(0.f, std::sqrt(2.f / sz[l]));
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
     std::vector<float> m(size_t(sz[l]) * sz[l + 1]);
-    for (auto& x : m) x = nd(rng);
+    for (auto& x : m) x = mode == "uniform" ? ud(rng) : nd(rng);
     w.push_back(std::move(m));
   }
   return w;
 }
 
+// Kaggle "digit-recognizer" train.csv (header, then label,pixel0..pixel783), as used by the
+// NumPy repo. Shuffled with `seed`, the first `holdout` rows become the test set.
+static bool load_kaggle_csv(const std::string& path, int holdout, unsigned seed, MnistSet& train, MnistSet& test) {
+  std::ifstream in(path);
+  if (!in) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return false; }
+  std::string line;
+  std::getline(in, line);  // header
+  std::vector<std::vector<unsigned char>> rows;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    std::vector<unsigned char> r;
+    r.reserve(785);
+    const char* p = line.c_str();
+    while (*p) {
+      r.push_back(static_cast<unsigned char>(std::strtol(p, const_cast<char**>(&p), 10)));
+      if (*p == ',') ++p;
+      else if (*p) ++p;
+    }
+    if (r.size() != 785) { std::fprintf(stderr, "bad CSV row (%zu values)\n", r.size()); return false; }
+    rows.push_back(std::move(r));
+  }
+  std::mt19937 rng(seed);
+  std::shuffle(rows.begin(), rows.end(), rng);
+  auto fill = [&](MnistSet& s, size_t a, size_t b) {
+    s.n = int(b - a); s.rows = 28; s.cols = 28;
+    s.images.resize(size_t(s.n) * 784);
+    s.labels.resize(s.n);
+    for (size_t i = a; i < b; ++i) {
+      s.labels[i - a] = rows[i][0];
+      for (int j = 0; j < 784; ++j) s.images[(i - a) * 784 + j] = rows[i][1 + j] / 255.f;
+    }
+  };
+  fill(test, 0, size_t(holdout));
+  fill(train, size_t(holdout), rows.size());
+  return true;
+}
+
+static float accuracy_of(const std::vector<float>& logits, const std::vector<int>& labels, int m, int c) {
+  int correct = 0;
+  for (int i = 0; i < m; ++i) {
+    const float* z = &logits[size_t(i) * c];
+    correct += int(std::max_element(z, z + c) - z) == labels[i];
+  }
+  return float(correct) / m;
+}
+
+// Host-path evaluation (cpu backend / --host-batches).
 static float evaluate(Mlp& net, Ops& op, const MnistSet& d) {
   std::vector<int> idx(d.n);
   std::iota(idx.begin(), idx.end(), 0);
@@ -357,11 +462,26 @@ static float evaluate(Mlp& net, Ops& op, const MnistSet& d) {
     net.load_batch(d, &idx[s], m, xb, yb);
     net.forward(op, m);
     copy_out(logits.data(), net.A[net.L], size_t(m) * net.sz[net.L], net.gpu);
-    for (int i = 0; i < m; ++i) {
-      const float* z = &logits[size_t(i) * net.sz[net.L]];
-      int arg = int(std::max_element(z, z + net.sz[net.L]) - z);
-      correct += arg == yb[i];
-    }
+    correct += int(std::lround(accuracy_of(logits, yb, m, net.sz[net.L]) * m));
+  }
+  return float(correct) / d.n;
+}
+
+// Device-path evaluation: the set stays on the GPU; only logits come back.
+static float evaluate(Mlp& net, Ops& op, DevSet& d, const MnistSet& host) {
+  std::vector<int> id(d.n);
+  std::iota(id.begin(), id.end(), 0);
+  d.set_order(id);
+  const int c = net.sz[net.L];
+  std::vector<float> logits(size_t(net.maxB) * c);
+  int correct = 0;
+  for (int s = 0; s < d.n; s += net.maxB) {
+    int m = std::min(net.maxB, d.n - s);
+    net.load_batch(d, s, m);
+    net.forward(op, m);
+    copy_out(logits.data(), net.A[net.L], size_t(m) * c, true);
+    std::vector<int> lab(host.labels.begin() + s, host.labels.begin() + s + m);
+    correct += int(std::lround(accuracy_of(logits, lab, m, c) * m));
   }
   return float(correct) / d.n;
 }
@@ -369,12 +489,27 @@ static float evaluate(Mlp& net, Ops& op, const MnistSet& d) {
 // ============================================================ main
 struct Args {
   std::string backend = "cublas";
-  std::vector<int> layers = {784, 128, 10};  // CHANGE to your NumPy repo's sizes
-  int epochs = 10, batch = 64;
-  float lr = 0.1f;
+  std::vector<int> layers = {784, 128, 10};
+  int epochs = 10, batch = 64;  // batch 0 = full batch (all training samples per step)
+  float lr = 0.1f, grad_scale = 1.f;
   unsigned seed = 42;
-  bool check = false;
+  std::string init = "he", data = "mnist", csv = std::string(DATA_DIR) + "/train.csv";
+  int holdout = 1000, print_every = 1;
+  bool check = false, host_batches = false;
 };
+
+static void usage() {
+  std::printf(
+      "Usage: ./mlp [options]\n"
+      "  --backend own|cublas|cpu   --layers 784,128,10   --epochs N   --batch B (0 = full batch)\n"
+      "  --lr F   --seed S   --init he|uniform   --grad-scale F\n"
+      "  --data mnist|csv   --csv PATH (Kaggle train.csv)   --holdout N   --print-every N\n"
+      "  --host-batches   gather batches on the CPU and copy each one (old path, for comparison)\n"
+      "  --check          gradient check of one batch vs the CPU reference\n"
+      "  --numpy-compat   reproduce Legendparth/Basic_Neural_network_from_scratch:\n"
+      "                   784-10-10-10, uniform init, full batch, 500 iterations, lr 0.1,\n"
+      "                   output gradient 2*(p - y), Kaggle train.csv with 1000 held out\n");
+}
 
 static Args parse(int argc, char** argv) {
   Args a;
@@ -389,13 +524,31 @@ static Args parse(int argc, char** argv) {
     else if (k == "--batch") a.batch = std::stoi(val());
     else if (k == "--lr") a.lr = std::stof(val());
     else if (k == "--seed") a.seed = unsigned(std::stoul(val()));
+    else if (k == "--init") a.init = val();
+    else if (k == "--grad-scale") a.grad_scale = std::stof(val());
+    else if (k == "--data") a.data = val();
+    else if (k == "--csv") { a.csv = val(); a.data = "csv"; }
+    else if (k == "--holdout") a.holdout = std::stoi(val());
+    else if (k == "--print-every") a.print_every = std::stoi(val());
+    else if (k == "--host-batches") a.host_batches = true;
     else if (k == "--check") a.check = true;
-    else if (k == "--layers") {
+    else if (k == "--numpy-compat") {
+      a.layers = {784, 10, 10, 10};
+      a.init = "uniform";
+      a.batch = 0;
+      a.epochs = 500;
+      a.lr = 0.1f;
+      a.grad_scale = 2.f;
+      a.data = "csv";
+      a.holdout = 1000;
+      a.print_every = 50;
+    } else if (k == "--layers") {
       a.layers.clear();
       std::stringstream ss(val());
       std::string t;
       while (std::getline(ss, t, ',')) a.layers.push_back(std::stoi(t));
-    } else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
+    } else if (k == "-h" || k == "--help") { usage(); std::exit(0); }
+    else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); usage(); std::exit(1); }
   }
   if (a.layers.size() < 2 || a.layers.front() != 784 || a.layers.back() != 10) {
     std::fprintf(stderr, "--layers must start with 784 and end with 10\n");
@@ -420,20 +573,22 @@ static std::string join(const std::vector<int>& v) {
 
 // One batch through CPU and GPU from identical weights; compare loss and every gradient.
 static int grad_check(const Args& a, const MnistSet& train) {
-  auto w0 = init_weights(a.layers, a.seed);
+  const int B = a.batch;
+  auto w0 = init_weights(a.layers, a.seed, a.init);
   CpuOps cpu;
   auto gpu = make_ops(a.backend == "cpu" ? "cublas" : a.backend);
-  Mlp nc(a.layers, a.batch, false, w0), ng(a.layers, a.batch, true, w0);
-  std::vector<int> idx(a.batch);
+  Mlp nc(a.layers, B, false, w0), ng(a.layers, B, true, w0);
+  nc.grad_scale = ng.grad_scale = a.grad_scale;
+  std::vector<int> idx(B);
   std::iota(idx.begin(), idx.end(), 0);
-  std::vector<float> xb(size_t(a.batch) * 784);
-  std::vector<int> yb(a.batch);
-  nc.load_batch(train, idx.data(), a.batch, xb, yb);
-  ng.load_batch(train, idx.data(), a.batch, xb, yb);
+  std::vector<float> xb(size_t(B) * 784);
+  std::vector<int> yb(B);
+  nc.load_batch(train, idx.data(), B, xb, yb);
+  ng.load_batch(train, idx.data(), B, xb, yb);
   for (Mlp* n : {&nc, &ng}) {
     Ops& op = n->gpu ? *gpu : static_cast<Ops&>(cpu);
-    n->forward(op, a.batch);
-    n->backward(op, a.batch);
+    n->forward(op, B);
+    n->backward(op, B);
     op.sync();
   }
   bool ok = true;
@@ -444,9 +599,9 @@ static int grad_check(const Args& a, const MnistSet& train) {
     std::printf("  %-6s layer %d  max_abs_err=%.3e  %s\n", name, l, err, err <= tol ? "ok" : "MISMATCH");
     ok = ok && err <= tol;
   };
-  std::printf("gradient check (%s vs cpu), batch=%d\n", a.backend.c_str(), a.batch);
+  std::printf("gradient check (%s vs cpu), batch=%d\n", a.backend.c_str(), B);
   cmp("loss", -1, nc.loss, ng.loss, 1);
-  cmp("logits", int(a.layers.size()) - 1, nc.A.back(), ng.A.back(), size_t(a.batch) * 10);
+  cmp("logits", int(a.layers.size()) - 1, nc.A.back(), ng.A.back(), size_t(B) * 10);
   for (int l = 0; l < nc.L; ++l) {
     cmp("dW", l, nc.dW[l], ng.dW[l], size_t(a.layers[l]) * a.layers[l + 1]);
     cmp("db", l, nc.db[l], ng.db[l], a.layers[l + 1]);
@@ -460,45 +615,81 @@ int main(int argc, char** argv) {
   DeviceInfo dev = query_device();
   MnistSet train, test;
   const std::string dir = DATA_DIR;
-  if (!load_mnist(dir + "/train-images-idx3-ubyte", dir + "/train-labels-idx1-ubyte", train) ||
-      !load_mnist(dir + "/t10k-images-idx3-ubyte", dir + "/t10k-labels-idx1-ubyte", test))
+  if (a.data == "csv") {
+    if (!load_kaggle_csv(a.csv, a.holdout, a.seed, train, test)) return 1;
+  } else if (!load_mnist(dir + "/train-images-idx3-ubyte", dir + "/train-labels-idx1-ubyte", train) ||
+             !load_mnist(dir + "/t10k-images-idx3-ubyte", dir + "/t10k-labels-idx1-ubyte", test)) {
     return 1;
-  std::printf("MNIST: %d train, %d test | layers %s | batch %d | lr %g | backend %s\n", train.n, test.n,
-              join(a.layers).c_str(), a.batch, a.lr, a.backend.c_str());
-
-  if (a.check) return grad_check(a, train);
-
+  }
+  const int B = a.batch > 0 ? a.batch : train.n;
+  if (a.check) {
+    if (a.batch <= 0) a.batch = 64;
+    return grad_check(a, train);
+  }
   auto op = make_ops(a.backend);
-  Mlp net(a.layers, a.batch, op->on_gpu(), init_weights(a.layers, a.seed));
-  Csv csv("mlp.csv");  // reuses the common CSV columns: version=backend, size=layers, metric=accuracy
+  const bool resident = op->on_gpu() && !a.host_batches;
+  std::printf("%s: %d train, %d test | layers %s | init %s | batch %d%s | lr %g | grad scale %g | backend %s | %s\n",
+              a.data == "csv" ? "Kaggle CSV" : "MNIST", train.n, test.n, join(a.layers).c_str(), a.init.c_str(), B,
+              a.batch > 0 ? "" : " (full)", a.lr, a.grad_scale, a.backend.c_str(),
+              op->on_gpu() ? (resident ? "data resident on GPU" : "host batches") : "cpu");
+
+  Mlp net(a.layers, B, op->on_gpu(), init_weights(a.layers, a.seed, a.init));
+  net.grad_scale = a.grad_scale;
+  std::unique_ptr<DevSet> dtrain, dtest;
+  if (resident) {
+    dtrain = std::make_unique<DevSet>(train);
+    dtest = std::make_unique<DevSet>(test);
+  }
+  Csv csv("mlp.csv");  // columns reused: version=backend, size=config, time_ms=epoch time, metric=test acc
+  const std::string config = (a.data == "csv" ? "csv_" : "mnist_") + join(a.layers) + "_b" + std::to_string(B) +
+                             "_" + a.init + (resident ? "_resident" : "_hostbatch");
   std::vector<int> idx(train.n);
   std::iota(idx.begin(), idx.end(), 0);
-  std::vector<float> xb(size_t(a.batch) * 784);
-  std::vector<int> yb(a.batch);
+  std::vector<float> xb(size_t(B) * 784);
+  std::vector<int> yb(B);
   std::mt19937 rng(a.seed);
-  const int nbatches = train.n / a.batch;  // drops the last partial batch; match your NumPy code
+  const int nbatches = train.n / B;  // drops the last partial batch
+  const bool full_batch = B == train.n;
+  double total = 0;
+  bool input_ready = false;
 
   for (int e = 1; e <= a.epochs; ++e) {
-    std::shuffle(idx.begin(), idx.end(), rng);
+    if (!full_batch) {
+      std::shuffle(idx.begin(), idx.end(), rng);  // full batch: order is irrelevant, as in NumPy
+      if (resident) dtrain->set_order(idx);
+    }
     float zero = 0.f;
     copy_in(net.loss, &zero, 1, net.gpu);
     op->sync();
     auto t0 = std::chrono::steady_clock::now();
     for (int bi = 0; bi < nbatches; ++bi) {
-      net.load_batch(train, &idx[size_t(bi) * a.batch], a.batch, xb, yb);
-      net.forward(*op, a.batch);
-      net.backward(*op, a.batch);
+      if (resident) {
+        // Full batch: the input never changes, so gather once (found with Nsight Systems: the
+        // per-iteration 128 MB gather was ~45% of GPU time). Evaluation overwrites A[0].
+        if (!(full_batch && input_ready)) net.load_batch(*dtrain, bi * B, B);
+        input_ready = full_batch;
+      } else {
+        net.load_batch(train, &idx[size_t(bi) * B], B, xb, yb);
+      }
+      net.forward(*op, B);
+      net.backward(*op, B);
       net.update(*op, a.lr);
     }
     op->sync();
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    float loss_sum = 0.f;
-    copy_out(&loss_sum, net.loss, 1, net.gpu);
-    float acc = evaluate(net, *op, test);
-    std::printf("epoch %2d  time %.3f s  train_loss %.4f  test_acc %.2f%%\n", e, secs,
-                loss_sum / (nbatches * a.batch), 100 * acc);
-    csv.row(dev.name, "mlp_epoch" + std::to_string(e), a.backend, join(a.layers) + "_b" + std::to_string(a.batch),
-            float(secs * 1e3), 100.0 * acc, "test_acc_pct", loss_sum / (nbatches * a.batch), true, 0);
+    total += secs;
+    if (e % a.print_every == 0 || e == 1 || e == a.epochs) {
+      float loss_sum = 0.f;
+      copy_out(&loss_sum, net.loss, 1, net.gpu);
+      float acc = resident ? evaluate(net, *op, *dtest, test) : evaluate(net, *op, test);
+      input_ready = false;
+      std::printf("%s %4d  time %8.3f ms  train_loss %.4f  test_acc %.2f%%\n", full_batch ? "iter " : "epoch", e,
+                  secs * 1e3, loss_sum / (nbatches * B), 100 * acc);
+      csv.row(dev.name, "mlp_epoch" + std::to_string(e), a.backend, config, float(secs * 1e3), 100.0 * acc,
+              "test_acc_pct", loss_sum / (nbatches * B), true, 0);
+    }
   }
+  std::printf("total training time %.3f s, mean %.3f ms per %s\n", total, 1e3 * total / a.epochs,
+              full_batch ? "iteration" : "epoch");
   return 0;
 }

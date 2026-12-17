@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
 
 # RTX 3050 Laptop = GA107 = compute capability 8.6. Jetson Orin Nano = 8.7.
-# Override with: cmake -B build -DCMAKE_CUDA_ARCHITECTURES=87
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 86)
-endif()
+# Override with: cmake -B build -DCFS_CUDA_ARCH=87
+# (A plain default is not enough: the conda cuda-nvcc package exports CUDAARCHS, which would
+# otherwise make CMake build for every architecture.)
+set(CFS_CUDA_ARCH 86 CACHE STRING "CUDA architecture to build for")
+set(CMAKE_CUDA_ARCHITECTURES ${CFS_CUDA_ARCH})
 
 project(cuda_from_scratch LANGUAGES CXX CUDA)
 
@@ -46,3 +47,6 @@ add_test(NAME reduction  COMMAND reduction 1000003)
 add_test(NAME transpose  COMMAND transpose 1000 777)
 add_test(NAME sgemm      COMMAND sgemm 257)
 add_test(NAME conv2d     COMMAND conv2d 513 311 5)
+file(MAKE_DIRECTORY ${CMAKE_SOURCE_DIR}/test_results)
+set_tests_properties(vector_add reduction transpose sgemm conv2d PROPERTIES
+                     ENVIRONMENT "CFS_RESULTS_DIR=${CMAKE_SOURCE_DIR}/test_results")

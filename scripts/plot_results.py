@@ -6,9 +6,9 @@ import matplotlib.pyplot as plt
 
 res = pathlib.Path(__file__).resolve().parent.parent / "results"
 for csv in sorted(res.glob("*.csv")):
-    if csv.stem == "mlp":
-        continue
     df = pd.read_csv(csv)
+    if csv.stem.startswith("mlp") or "pass" not in df.columns:
+        continue
     df = df[df["pass"] == 1]
     df = df.groupby(["kernel", "version", "size"], as_index=False).last()
     for kernel, g in df.groupby("kernel"):

@@ -1,5 +1,5 @@
 build/
-toolchain/
-profiles/
+/profiles/
+/test_results/
 data/*
 !data/.gitkeep
